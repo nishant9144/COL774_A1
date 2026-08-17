@@ -1,28 +1,3 @@
-"""
-COL 774 - Assignment 1, Part (c): Feature Engineering for HR  [10 pts, competitive]
-
-    python3 part_c.py train.csv test.csv predictions.txt
-
-Approach (all numpy; no numpy.fft, no scipy/tsfresh/etc., no PCA; final model
-LINEAR). On this data the E4 heart rate is an activity-driven 10-second average,
-and the BVP pulse rate is NOT cleanly recoverable, so we do NOT try to read a
-rate off the BVP. Instead we use:
-  * whole-window summary statistics of BVP, the three accelerometer axes, the
-    accelerometer magnitude, and EDA  (activity + arousal + amplitude);
-  * BVP signal-QUALITY features: how periodic the band-passed pulse is
-    (autocorrelation peak/mean) -- a clean periodic pulse means rest -> low HR;
-  * a degree-3 per-feature polynomial expansion of the standardized features,
-    because HR-vs-activity is a saturating (nonlinear) curve and a linear model
-    needs the extra basis to fit it.
-Model: ridge regression with K-fold cross-validation for lambda (the Part (b)
-closed form  W = (XtX + lam*R)^-1 XtY, intercept unregularized), hand-rolled so
-Part (c) is fully self-contained. Impute (train median) + standardize (train
-mean/std) are fit on TRAIN only. Budget: 30 min / 24 GB (Kaggle, T4).
-
-Column layout per 1 s block (10 blocks, oldest first): acc_x[32], acc_y[32],
-acc_z[32], bvp[64], eda[4] = 164 -> 1640; concatenating blocks in order gives
-the chronological full-length signals.
-"""
 import sys
 import numpy as np
 import pandas as pd
@@ -31,10 +6,7 @@ TARGET = "hr"
 BLOCK = 164
 FS_BVP, FS_ACC, FS_EDA = 64.0, 32.0, 4.0
 
-
-# --------------------------- signal reconstruction -------------------------
 def split_signals(X):
-    """(n, 1640) -> chronological signals via index math (respects column order)."""
     n, m = X.shape
     nb = m // BLOCK
     B = X.reshape(n, nb, BLOCK)
@@ -46,9 +18,7 @@ def split_signals(X):
     return acc_x, acc_y, acc_z, bvp, eda
 
 
-# --------------------------- small numpy helpers ---------------------------
 def _movavg(x, w):
-    """Vectorized centered moving average (edges shrink the window)."""
     n, L = x.shape
     c = np.cumsum(np.concatenate([np.zeros((n, 1)), x], axis=1), axis=1)
     lo = np.clip(np.arange(L) - w // 2, 0, L)
@@ -56,8 +26,11 @@ def _movavg(x, w):
     return (c[:, hi] - c[:, lo]) / (hi - lo)
 
 
+def _bandpass(x, fast, slow):
+    return _movavg(x, fast) - _movavg(x, slow)
+
+
 def _slope(sig, fs):
-    """Least-squares slope of each row against time (seconds)."""
     L = sig.shape[1]
     t = np.arange(L) / fs
     t = t - t.mean()
@@ -72,19 +45,14 @@ def _row_corr(a, b):
     return num / den
 
 
-# ------------------------------- features ----------------------------------
 def basic_stats(sig, prefix, fs):
-    """~14 whole-window summary features for one signal (dict name -> (n,))."""
     d = {}
     d[prefix + "_mean"] = sig.mean(axis=1)
     d[prefix + "_std"] = sig.std(axis=1)
     d[prefix + "_min"] = sig.min(axis=1)
     d[prefix + "_max"] = sig.max(axis=1)
-    d[prefix + "_range"] = d[prefix + "_max"] - d[prefix + "_min"]
     q = np.quantile(sig, [0.25, 0.5, 0.75], axis=1)
     d[prefix + "_q25"], d[prefix + "_median"], d[prefix + "_q75"] = q[0], q[1], q[2]
-    d[prefix + "_iqr"] = q[2] - q[0]
-    d[prefix + "_energy"] = (sig ** 2).mean(axis=1)
     d[prefix + "_absmean"] = np.abs(sig).mean(axis=1)
     diff = np.diff(sig, axis=1)
     d[prefix + "_mad"] = np.abs(diff).mean(axis=1)
@@ -93,27 +61,41 @@ def basic_stats(sig, prefix, fs):
     return d
 
 
-def bvp_quality(bvp, fs=FS_BVP):
-    """Signal-quality + amplitude features of the band-passed (~0.6-4 Hz) BVP.
-    * periodicity (autocorr peak/mean): clean periodic pulse -> rest -> low HR;
-    * amplitude ENVELOPE (moving mean of |bp|): perfusion/contact proxy.
-    We do NOT convert periodicity to a rate -- the rate is not reliably
-    recoverable from this BVP."""
-    bp = _movavg(bvp, 16) - _movavg(bvp, 107)          # time-domain bandpass
+LAG_LO, LAG_HI = 18, 107
+AC_RATES = (50, 70, 90, 120, 160)
+
+
+def bvp_quality(bp, fs=FS_BVP):
     xz = bp - bp.mean(axis=1, keepdims=True)
     var = (xz ** 2).mean(axis=1) + 1e-9
     L = xz.shape[1]
-    lags = np.arange(18, 107)                           # ~42..213 bpm periods
-    ac = np.empty((bvp.shape[0], lags.size))
+    lags = np.arange(LAG_LO, LAG_HI)
+    ac = np.empty((bp.shape[0], lags.size))
     for j, lag in enumerate(lags):
         ac[:, j] = (xz[:, :L - lag] * xz[:, lag:]).mean(axis=1)
     ac /= var[:, None]
-    env = _movavg(np.abs(bp), 32)                       # amplitude envelope
-    return {
+    env = _movavg(np.abs(bp), 32)                  
+    out = {
         "bvp_ac_peak": ac.max(axis=1), "bvp_ac_mean": ac.mean(axis=1),
         "bvpenv_mean": env.mean(axis=1), "bvpenv_std": env.std(axis=1),
         "bvpenv_min": env.min(axis=1), "bvpenv_max": env.max(axis=1),
         "bvpenv_slope": _slope(env, fs),
+    }
+    for bpm in AC_RATES:                                
+        lag = int(round(60.0 * fs / bpm))               
+        out["bvp_ac_%dbpm" % bpm] = ac[:, lag - LAG_LO]
+    return out
+
+
+def zero_crossings(bvp_bp, mag_bp):
+    def _zcr(x, fs):
+        s = np.sign(x)
+        s[s == 0] = 1.0                                 
+        return (np.diff(s, axis=1) != 0).sum(axis=1) * fs / x.shape[1]
+    return {
+        "bvp_zcr": _zcr(bvp_bp, FS_BVP),                       
+        "accmag_zcr": _zcr(mag_bp, FS_ACC),                    
+        "bvpdiff_zcr": _zcr(np.diff(bvp_bp, axis=1), FS_BVP),  
     }
 
 
@@ -121,9 +103,13 @@ def build_features(X):
     acc_x, acc_y, acc_z, bvp, eda = split_signals(X)
     mag = np.sqrt(acc_x ** 2 + acc_y ** 2 + acc_z ** 2)
 
+    bvp_bp = _bandpass(bvp, 16, 107)
+    mag_bp = _bandpass(mag, 8, 64)
+
     feats = {}
     feats.update(basic_stats(bvp, "bvp", FS_BVP))
-    feats.update(bvp_quality(bvp))
+    feats.update(bvp_quality(bvp_bp))
+    feats.update(zero_crossings(bvp_bp, mag_bp))
     feats.update(basic_stats(acc_x, "accx", FS_ACC))
     feats.update(basic_stats(acc_y, "accy", FS_ACC))
     feats.update(basic_stats(acc_z, "accz", FS_ACC))
@@ -133,32 +119,18 @@ def build_features(X):
     feats["acc_xz_corr"] = _row_corr(acc_x, acc_z)
     feats["acc_yz_corr"] = _row_corr(acc_y, acc_z)
 
-    # log-energies: energies are heavy-tailed; log gives the polynomial basis
-    # a better-behaved axis for the saturating HR-vs-activity relationship
-    jerk = np.diff(mag, axis=1)
-    feats["log_accmag_energy"] = np.log1p((mag ** 2).mean(axis=1))
-    feats["log_bvp_energy"] = np.log1p((bvp ** 2).mean(axis=1))
-    feats["log_jerk_energy"] = np.log1p((jerk ** 2).mean(axis=1))
-    feats["log_eda_mean"] = np.log1p(np.maximum(eda.mean(axis=1), 0.0))
-
     names = list(feats.keys())
     F = np.column_stack([feats[k] for k in names]).astype(np.float64)
-    F[~np.isfinite(F)] = np.nan                        # imputer handles gaps
+    F[~np.isfinite(F)] = np.nan                       
     return F, names
 
-
-# --------------------- model: Part (b) ridge + K-fold CV -------------------
-def _expand(Z, degree):
-    """Per-feature polynomial basis [Z, Z^2, ..., Z^degree]. Z is clipped to
-    a sane range first so cubes of standardized outliers can't explode."""
-    Z = np.clip(Z, -8.0, 8.0)
+def _expand(Z, degree, clip):
+    Z = np.clip(Z, -clip, clip)
     return np.hstack([Z ** k for k in range(1, degree + 1)])
 
 
-def fit_ridge_cv(F, y, lambdas, degree=3, n_folds=5, metric="nmae", seed=0):
-    """Impute (train median) + standardize (train mean/std) + degree-D expansion,
-    then choose lambda by K-fold CV with the Part (b) closed form (intercept in
-    column 0, unregularized). Returns a state dict used by predict()."""
+def fit_ridge_cv(F, y, lambdas, clips=(1.0,1.5, 2.0, 2.5, 3.0, 4.0),
+                 degree=3, n_folds=5, metric="nmae", seed=0):
     med = np.nanmedian(F, axis=0)
     med = np.where(np.isfinite(med), med, 0.0)
     Fi = np.where(np.isfinite(F), F, med)
@@ -166,47 +138,44 @@ def fit_ridge_cv(F, y, lambdas, degree=3, n_folds=5, metric="nmae", seed=0):
     sd = Fi.std(axis=0)
     sd[sd == 0] = 1.0
 
-    Z = _expand((Fi - mu) / sd, degree)
-    n, k = Z.shape
-    Xa = np.hstack([np.ones((n, 1)), Z])
-    R = np.eye(k + 1)
-    R[0, 0] = 0.0
-    G = Xa.T @ Xa                                       # built once (Part b trick)
-    Xty = Xa.T @ y
+    Zs = (Fi - mu) / sd
+    n = Zs.shape[0]
     folds = np.array_split(np.random.default_rng(seed).permutation(n), n_folds)
 
-    best = None
-    for lam in lambdas:
-        errs = []
-        for fk in folds:
-            A = G - Xa[fk].T @ Xa[fk]                   # Gram of the other folds
-            b = Xty - Xa[fk].T @ y[fk]
-            W = np.linalg.inv(A + lam * R) @ b
-            pr, yk = Xa[fk] @ W, y[fk]
-            c = yk - yk.mean()
-            err = (np.abs(yk - pr).sum() / np.abs(c).sum()) if metric == "nmae" \
-                  else (((yk - pr) ** 2).sum() / (c ** 2).sum())
-            errs.append(err)
-        cv = float(np.mean(errs))
-        if best is None or cv < best[0]:                # keep first lambda on ties
-            best = (cv, lam)
+    best = None                                       
+    for clip in clips:
+        Z = _expand(Zs, degree, clip)
+        k = Z.shape[1]
+        Xa = np.hstack([np.ones((n, 1)), Z])
+        R = np.eye(k + 1)
+        R[0, 0] = 0.0
+        G = Xa.T @ Xa                                   
+        Xty = Xa.T @ y
+        pre = [(G - Xa[fk].T @ Xa[fk], Xty - Xa[fk].T @ y[fk], Xa[fk], y[fk])
+               for fk in folds]
+        for lam in lambdas:
+            errs = []
+            for A, b, Xk, yk in pre:
+                W = np.linalg.inv(A + lam * R) @ b
+                pr = Xk @ W
+                c = yk - yk.mean()
+                err = (np.abs(yk - pr).sum() / np.abs(c).sum()) if metric == "nmae" \
+                      else (((yk - pr) ** 2).sum() / (c ** 2).sum())
+                errs.append(err)
+            cv = float(np.mean(errs))
+            if best is None or cv < best[0]:        
+                best = (cv, lam, clip, np.linalg.inv(G + lam * R) @ Xty)
 
-    W = np.linalg.inv(G + best[1] * R) @ Xty            # refit on all train
-    rng = float(y.max() - y.min())
-    return {"med": med, "mu": mu, "sd": sd, "degree": degree, "W": W,
-            "lambda": best[1],
-            "ylo": float(y.min()) - 0.1 * rng,          # clip bounds: guard the
-            "yhi": float(y.max()) + 0.1 * rng}          # polynomial extrapolation
+    return {"med": med, "mu": mu, "sd": sd, "degree": degree,
+            "W": best[3], "lambda": best[1], "clip": best[2], "cv": best[0]}
 
 
 def predict(state, F):
     Fi = np.where(np.isfinite(F), F, state["med"])
-    Z = _expand((Fi - state["mu"]) / state["sd"], state["degree"])
-    pred = np.hstack([np.ones((F.shape[0], 1)), Z]) @ state["W"]
-    return np.clip(pred, state["ylo"], state["yhi"])   # bound poly extrapolation
+    Z = _expand((Fi - state["mu"]) / state["sd"], state["degree"], state["clip"])
+    return np.hstack([np.ones((F.shape[0], 1)), Z]) @ state["W"]
 
 
-# --------------------------------- main ------------------------------------
 def main(train_csv, test_csv, pred_path):
     tr = pd.read_csv(train_csv)
     feat_cols = [c for c in tr.columns if c != TARGET]
