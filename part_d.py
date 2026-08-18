@@ -1,30 +1,6 @@
 """
-COL 774 - Assignment 1, Part (d): CGM Glucose Estimation  [15 pts, competitive]
-
     python3 part_d.py train               <d1|d2|d3> <train_dir>/ model.pkl
     python3 part_d.py feature_engineering <d1|d2|d3> <test_dir>/  model.pkl features.npy
-
-Spec compliance:
-  * Reads ONLY *.npz directly inside the supplied directory, lexicographic
-    filename order, concatenated preserving within-file row order; output rows
-    follow exactly this order (never drop/reorder/duplicate test rows).
-  * One file at a time; each modality accessed once and freed (<= 24 GB).
-  * Final features: impute(train median) -> standardize(train mean/std) ->
-    clip to +-CLIP_STD. The clip is part of the saved transform: the evaluator
-    computes w0 + Z @ w with NO post-processing, so bounding features is the
-    only legal way to bound extrapolation. Ridge is trained on this exact
-    final representation; intercept/coef are directly in mg/dL.
-  * PROTOCOL-AWARE alpha selection (PDF: local validation "should preserve
-    the intended splitting protocol"):
-      d1 random within-subject  -> shuffled 5-fold CV
-      d2 temporal within-subject-> per-subject expanding-window temporal folds
-                                   (train strictly earlier, validate later)
-      d3 cross-subject          -> GroupKFold on subject_id
-    scored by fold-wise NMAE (the graded metric). subject_id/timestamp are
-    used ONLY to build validation folds -- never as features.
-  * Alpha grid extends to 1e7 so ridge can shrink toward the mean predictor
-    when CV finds nothing that generalizes (protects d3 from NMAE > 1).
-  * Pickle: exactly the mandatory keys; < 500 features; no raw data stored.
 """
 import sys
 import pickle
@@ -34,7 +10,6 @@ from pathlib import Path
 import numpy as np
 from sklearn.impute import SimpleImputer
 from sklearn.preprocessing import StandardScaler
-from sklearn.linear_model import Ridge
 from sklearn.model_selection import GroupKFold, KFold
 
 warnings.filterwarnings("ignore")
@@ -42,8 +17,9 @@ warnings.filterwarnings("ignore")
 FS = {"e4_bvp": 64.0, "e4_hr": 1.0, "e4_eda": 4.0, "e4_temp": 4.0,
       "e4_acc": 32.0, "zephyr_ecg": 250.0, "zephyr_acc": 100.0,
       "zephyr_breathing": 25.0}
-CLIP_STD = 8.0
-ALPHAS = np.logspace(-2, 7, 28)      # up to 1e7: near-mean fallback reachable
+CLIPS = (1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 6.0, 8.0)
+DEGREES = (1, 2)
+ALPHAS = np.logspace(0, 6, 20)
 MAX_FEATURES = 500
 
 
@@ -51,7 +27,6 @@ def iter_npz_files(directory):
     return sorted(Path(directory).glob("*.npz"), key=lambda p: p.name)
 
 
-# ----------------------------- feature helpers ------------------------------
 def _slope(sig, fs):
     L = sig.shape[1]
     t = np.arange(L) / fs
@@ -72,29 +47,21 @@ def _lag1_autocorr(sig):
 
 
 def nan_stats(sig, prefix, fs):
-    """NaN-aware summary + dynamics features for an (N, L) signal."""
     d = {}
     d[prefix + "_mean"] = np.nanmean(sig, axis=1)
     d[prefix + "_std"] = np.nanstd(sig, axis=1)
     d[prefix + "_min"] = np.nanmin(sig, axis=1)
     d[prefix + "_max"] = np.nanmax(sig, axis=1)
-    d[prefix + "_range"] = d[prefix + "_max"] - d[prefix + "_min"]
     q = np.nanpercentile(sig, [25, 50, 75], axis=1)
     d[prefix + "_q25"], d[prefix + "_median"], d[prefix + "_q75"] = q[0], q[1], q[2]
-    d[prefix + "_iqr"] = q[2] - q[0]
-    d[prefix + "_energy"] = np.nanmean(sig ** 2, axis=1)
     filled = np.where(np.isfinite(sig), sig,
                       np.nanmean(sig, axis=1, keepdims=True))
     diff = np.diff(filled, axis=1)
     d[prefix + "_mad"] = np.abs(diff).mean(axis=1)
-    d[prefix + "_rmsdiff"] = np.sqrt((diff ** 2).mean(axis=1))   # RMSSD-like
-    d[prefix + "_ac1"] = _lag1_autocorr(filled)                  # smoothness
+    d[prefix + "_rmsdiff"] = np.sqrt((diff ** 2).mean(axis=1))
+    d[prefix + "_ac1"] = _lag1_autocorr(filled)
     d[prefix + "_crossrate"] = _cross_rate(filled)
     d[prefix + "_slope"] = _slope(filled, fs)
-    # 5-minute trend toward the CGM reading: last fifth minus first fifth
-    k = max(1, sig.shape[1] // 5)
-    d[prefix + "_trend"] = (np.nanmean(sig[:, -k:], axis=1)
-                            - np.nanmean(sig[:, :k], axis=1))
     return d
 
 
@@ -137,7 +104,6 @@ def _align(F, names, ref_names):
 
 
 def _collect(directory, want_target):
-    """Features (spec order) + subject ids + timestamps (+ targets)."""
     F_all, y_all, s_all, t_all, ref = [], [], [], [], None
     row0 = 0
     for path in iter_npz_files(directory):
@@ -170,11 +136,7 @@ def _collect(directory, want_target):
     return X, y, subjects, times, ref
 
 
-# ------------------------------ model selection -----------------------------
 def _temporal_folds(subjects, times, n_fifths=5):
-    """Per-subject expanding-window folds: order each subject's rows by time,
-    bin into fifths; validate on fifth k using ONLY strictly-earlier fifths
-    for training (k = 2, 3, 4). Preserves the d2 protocol."""
     fifth = np.zeros(len(subjects), dtype=int)
     for s in np.unique(subjects):
         m = np.where(subjects == s)[0]
@@ -191,14 +153,13 @@ def _temporal_folds(subjects, times, n_fifths=5):
 
 def build_folds(protocol, y, subjects, times):
     n = len(y)
-    if protocol == "d1":                                # random within-subject
+    if protocol == "d1":
         kf = KFold(n_splits=5, shuffle=True, random_state=0)
         return list(kf.split(np.arange(n)))
-    if protocol == "d2":                                # temporal within-subject
+    if protocol == "d2":
         folds = _temporal_folds(subjects, times)
         if folds:
             return folds
-    # d3 (and fallback): cross-subject grouped folds
     uniq = np.unique(subjects)
     if len(uniq) >= 2:
         gkf = GroupKFold(n_splits=min(5, len(uniq)))
@@ -207,50 +168,122 @@ def build_folds(protocol, y, subjects, times):
     return list(kf.split(np.arange(n)))
 
 
-def select_alpha(Z, y, folds, alphas=ALPHAS):
-    """Ridge alpha by CV over the supplied protocol-matched folds, scored by
-    fold-wise NMAE (the graded metric). Ties keep the first alpha."""
+def _subject_normalize(X, subjects):
+    """Z-score every feature within each subject to remove per-subject baselines.
+
+    Applied for d3 (cross-subject) at both train and test time; each subject's
+    windows are centred/scaled by that subject's own statistics.
+    """
+    Xn = X.astype(np.float64, copy=True)
+    for s in np.unique(subjects):
+        m = subjects == s
+        mu = X[m].mean(axis=0)
+        sd = X[m].std(axis=0)
+        sd = np.where(sd < 1e-8, 1.0, sd)
+        Xn[m] = (X[m] - mu) / sd
+    return Xn
+
+
+def _expand(Zs, degree, clip):
+    Zc = np.clip(Zs, -clip, clip)
+    if degree == 1:
+        return Zc
+    return np.hstack([Zc ** d for d in range(1, degree + 1)])
+
+
+def _expanded_names(base_names, degree):
+    names = list(base_names)
+    for d in range(2, degree + 1):
+        names.extend("%s^%d" % (nm, d) for nm in base_names)
+    return names
+
+
+def _nmae(y_true, y_pred):
+    c = np.abs(y_true - y_true.mean()).sum()
+    if c <= 0:
+        return float(np.abs(y_true - y_pred).mean())
+    return float(np.abs(y_true - y_pred).sum() / c)
+
+
+def select_model(Zs, y, folds, clips=CLIPS, degrees=DEGREES, alphas=ALPHAS):
+    """Search (clip, degree, alpha) by fold-wise NMAE.
+
+    Per clip the Gram of the highest-degree design is built once; lower degrees
+    reuse its leading block, and each fold reuses one Gram across all alphas.
+    """
+    n, m = Zs.shape
+    degrees = [d for d in degrees if m * d < MAX_FEATURES] or [1]
+    max_degree = max(degrees)
     best = None
-    for a in alphas:
-        errs = []
+
+    for clip in clips:
+        Xa = np.hstack([np.ones((n, 1)), _expand(Zs, max_degree, clip)])
+        G = Xa.T @ Xa
+        Xty = Xa.T @ y
+
+        parts = []
         for tr, va in folds:
-            model = Ridge(alpha=a).fit(Z[tr], y[tr])
-            p = model.predict(Z[va])
-            denom = np.abs(y[va] - y[va].mean()).sum()
-            errs.append(np.abs(y[va] - p).sum() / denom if denom > 0
-                        else np.abs(y[va] - p).mean())
-        cv = float(np.mean(errs))
-        if best is None or cv < best[0]:
-            best = (cv, float(a))
-    sys.stderr.write("selected alpha=%.4g (CV NMAE=%.4f)\n" % (best[1], best[0]))
-    return best[1]
+            Xv, yv = Xa[va], y[va]
+            if len(tr) + len(va) == n:      # complement fold: subtract instead
+                parts.append((Xv.T @ Xv, Xv.T @ yv, None, None, Xv, yv))
+            else:                           # d2 folds ignore the later rows
+                Xt = Xa[tr]
+                parts.append((None, None, Xt.T @ Xt, Xt.T @ y[tr], Xv, yv))
+
+        for degree in degrees:
+            k = m * degree
+            R = np.eye(k + 1)
+            R[0, 0] = 0.0
+            Gd, bd = G[:k + 1, :k + 1], Xty[:k + 1]
+            fold_systems = [
+                ((Gd - Gv[:k + 1, :k + 1], bd - bv[:k + 1])
+                 if Gt is None else (Gt[:k + 1, :k + 1], bt[:k + 1]))
+                + (Xv[:, :k + 1], yv)
+                for Gv, bv, Gt, bt, Xv, yv in parts
+            ]
+            for alpha in alphas:
+                errs = [_nmae(yv, Xv @ np.linalg.solve(A + alpha * R, b))
+                        for A, b, Xv, yv in fold_systems]
+                cv = float(np.mean(errs))
+                if best is None or cv < best[0]:
+                    W = np.linalg.solve(Gd + alpha * R, bd)
+                    best = (cv, float(alpha), float(clip), int(degree), W)
+
+    sys.stderr.write("selected clip=%.1f degree=%d alpha=%.4g (CV NMAE=%.4f)\n"
+                     % (best[2], best[3], best[1], best[0]))
+    return best
 
 
-# ---------------------------------- modes -----------------------------------
 def train(protocol, train_dir, model_pkl):
     X, y, subjects, times, names = _collect(train_dir, want_target=True)
-    keep = np.isfinite(y)                        # drop unlabeled TRAIN rows only
+    keep = np.isfinite(y)
     X, y, subjects, times = X[keep], y[keep], subjects[keep], times[keep]
 
     imputer = SimpleImputer(strategy="median").fit(X)
-    scaler = StandardScaler().fit(imputer.transform(X))
-    Z = np.clip(scaler.transform(imputer.transform(X)), -CLIP_STD, CLIP_STD)
+    Xi = imputer.transform(X)
+    per_subject = protocol == "d3"
+    if per_subject:
+        Xi = _subject_normalize(Xi, subjects)
+    scaler = StandardScaler().fit(Xi)
+    Zs = scaler.transform(Xi)
 
-    assert Z.shape[1] == len(names) < MAX_FEATURES, "feature-count limit"
     folds = build_folds(protocol, y, subjects, times)
-    alpha = select_alpha(Z, y, folds)
-    model = Ridge(alpha=alpha).fit(Z, y)         # target in raw mg/dL
+    cv, alpha, clip, degree, W = select_model(Zs, y, folds)
+    final_names = _expanded_names(names, degree)
+    assert len(final_names) < MAX_FEATURES, "feature-count limit"
 
     state = {
         "format_version": 1,
         "protocol": protocol,
-        "intercept": float(model.intercept_),
-        "coef": np.asarray(model.coef_, dtype=np.float64).ravel(),
-        "feature_names": list(names),
+        "intercept": float(W[0]),
+        "coef": np.asarray(W[1:], dtype=np.float64).ravel(),
+        "feature_names": final_names,
         "preprocessing_state": {
             "imputer": imputer, "scaler": scaler,
-            "clip_std": CLIP_STD, "feature_names": list(names),
-            "alpha": alpha,
+            "base_feature_names": list(names),
+            "clip_std": clip, "degree": degree,
+            "alpha": alpha, "cv_nmae": cv,
+            "per_subject": per_subject,
         },
     }
     assert len(state["coef"]) == len(state["feature_names"])
@@ -262,12 +295,14 @@ def feature_engineering(protocol, test_dir, model_pkl, features_npy):
     with open(model_pkl, "rb") as f:
         state = pickle.load(f)
     prep = state["preprocessing_state"]
-    ref_names = state["feature_names"]
 
-    X, _, _, _, names = _collect(test_dir, want_target=False)
-    X = _align(X, names, ref_names)
-    Z = prep["scaler"].transform(prep["imputer"].transform(X))
-    Z = np.clip(Z, -prep["clip_std"], prep["clip_std"])
+    X, _, subjects, _, names = _collect(test_dir, want_target=False)
+    X = _align(X, names, prep["base_feature_names"])
+    Xi = prep["imputer"].transform(X)
+    if prep.get("per_subject"):
+        Xi = _subject_normalize(Xi, subjects)
+    Zs = prep["scaler"].transform(Xi)
+    Z = _expand(Zs, prep["degree"], prep["clip_std"])
     Z = np.nan_to_num(Z, nan=0.0, posinf=0.0, neginf=0.0)
 
     assert Z.ndim == 2 and Z.shape[1] == len(state["coef"])
