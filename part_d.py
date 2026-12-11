@@ -28,8 +28,7 @@ def iter_npz_files(directory):
 
 
 def _slope(sig, fs):
-    L = sig.shape[1]
-    t = np.arange(L) / fs
+    t = np.arange(sig.shape[1]) / fs
     t = t - t.mean()
     return (sig - sig.mean(axis=1, keepdims=True)) @ t / (t @ t)
 
@@ -37,13 +36,6 @@ def _slope(sig, fs):
 def _cross_rate(sig):
     c = sig - sig.mean(axis=1, keepdims=True)
     return (np.diff(np.signbit(c), axis=1) != 0).sum(axis=1).astype(np.float64)
-
-
-def _lag1_autocorr(sig):
-    c = sig - sig.mean(axis=1, keepdims=True)
-    num = (c[:, :-1] * c[:, 1:]).mean(axis=1)
-    den = (c ** 2).mean(axis=1) + 1e-12
-    return num / den
 
 
 def nan_stats(sig, prefix, fs):
@@ -59,7 +51,6 @@ def nan_stats(sig, prefix, fs):
     diff = np.diff(filled, axis=1)
     d[prefix + "_mad"] = np.abs(diff).mean(axis=1)
     d[prefix + "_rmsdiff"] = np.sqrt((diff ** 2).mean(axis=1))
-    d[prefix + "_ac1"] = _lag1_autocorr(filled)
     d[prefix + "_crossrate"] = _cross_rate(filled)
     d[prefix + "_slope"] = _slope(filled, fs)
     return d
@@ -169,11 +160,6 @@ def build_folds(protocol, y, subjects, times):
 
 
 def _subject_normalize(X, subjects):
-    """Z-score every feature within each subject to remove per-subject baselines.
-
-    Applied for d3 (cross-subject) at both train and test time; each subject's
-    windows are centred/scaled by that subject's own statistics.
-    """
     Xn = X.astype(np.float64, copy=True)
     for s in np.unique(subjects):
         m = subjects == s
@@ -206,11 +192,6 @@ def _nmae(y_true, y_pred):
 
 
 def select_model(Zs, y, folds, clips=CLIPS, degrees=DEGREES, alphas=ALPHAS):
-    """Search (clip, degree, alpha) by fold-wise NMAE.
-
-    Per clip the Gram of the highest-degree design is built once; lower degrees
-    reuse its leading block, and each fold reuses one Gram across all alphas.
-    """
     n, m = Zs.shape
     degrees = [d for d in degrees if m * d < MAX_FEATURES] or [1]
     max_degree = max(degrees)
@@ -224,9 +205,9 @@ def select_model(Zs, y, folds, clips=CLIPS, degrees=DEGREES, alphas=ALPHAS):
         parts = []
         for tr, va in folds:
             Xv, yv = Xa[va], y[va]
-            if len(tr) + len(va) == n:      # complement fold: subtract instead
+            if len(tr) + len(va) == n:
                 parts.append((Xv.T @ Xv, Xv.T @ yv, None, None, Xv, yv))
-            else:                           # d2 folds ignore the later rows
+            else:
                 Xt = Xa[tr]
                 parts.append((None, None, Xt.T @ Xt, Xt.T @ y[tr], Xv, yv))
 

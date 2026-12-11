@@ -55,8 +55,11 @@ clipped on training data, then expanded per feature to degree $\in\{1,2\}$. The 
 predictor is \textbf{ridge regression}, linear in the final representation,
 $\hat y = w_0 + \mathbf{w}^{\top}\mathbf{z}$, with \emph{protocol-aware} validation:
 d1 uses shuffled 5-fold CV, d2 uses per-subject expanding-window temporal folds, and
-d3 uses \texttt{GroupKFold} on \texttt{subject\_id}; \texttt{subject\_id} and
-\texttt{timestamp} are used only to build folds, never as features.
+d3 uses \texttt{GroupKFold} on \texttt{subject\_id}. For d3 we additionally z-score every
+feature \emph{within each subject} (per-subject normalisation) before standardisation, to
+remove subject-specific baselines that do not transfer to unseen subjects. Throughout,
+\texttt{subject\_id} and \texttt{timestamp} are used only to build folds and to group the
+per-subject normalisation, never as features.
 
 \section{Normalized Squared Acceleration}
 For accelerometer samples $(a_x(t),a_y(t),a_z(t))$ the squared magnitude and its
@@ -114,12 +117,12 @@ Feature & Modality & $|\text{std.\ coef}|$ \\
 \toprule
 Proto & Feature & Modality & $|\text{std.\ coef}|$ \\
 \midrule
-d1 & \texttt{e4\_temp\_energy}$^2$      & Temp    & 34.38 \\
-d1 & \texttt{e4\_temp\_mean}$^2$        & Temp    & 31.93 \\
-d2 & \texttt{zephyr\_acc\_ax1\_mean}$^2$& Z.\ Acc & 1.13 \\
-d2 & \texttt{e4\_acc\_mag\_q25}$^2$     & E4 Acc  & 0.89 \\
-d3 & \texttt{zephyr\_breathing\_mad}    & Breath  & 1.39 \\
-d3 & \texttt{e4\_bvp\_median}           & BVP     & 1.17 \\
+d1 & \texttt{zephyr\_breathing\_max}    & Breath  & 17.75 \\
+d1 & \texttt{zephyr\_breathing\_mad}    & Breath  & 14.01 \\
+d2 & \texttt{zephyr\_acc\_ax1\_mean}$^2$& Z.\ Acc & 1.50 \\
+d2 & \texttt{zephyr\_ecg\_max}          & ECG     & 1.25 \\
+d3 & \texttt{zephyr\_ecg\_max}$^2$      & ECG     & 0.043 \\
+d3 & \texttt{zephyr\_ecg\_min}$^2$      & ECG     & 0.040 \\
 \bottomrule
 \end{tabular}
 \end{minipage}
@@ -127,10 +130,12 @@ d3 & \texttt{e4\_bvp\_median}           & BVP     & 1.17 \\
 
 \emph{Interpretation.} For HR, BVP \texttt{mad} (successive-difference variability)
 and acc-$x$ level/variability dominate: HR is largely an activity-driven quantity, so
-motion amplitude and pulse-shape variability are the strongest cues. For glucose, the
-strongest terms are physiological \emph{level/variability} of skin temperature,
-breathing and pulse; the small standardised magnitudes on d2/d3 reflect heavy
-shrinkage, i.e.\ few features generalise across time or subjects.
+motion amplitude and pulse-shape variability are the strongest cues. For glucose, d1 is
+led by respiration level/variability (\texttt{zephyr\_breathing}); on d2 and especially
+d3 the standardised magnitudes collapse (d3 $\sim\!0.04$), reflecting the very heavy
+shrinkage ($\alpha=10^{6}$) needed to generalise. After per-subject normalisation the
+surviving d3 terms are purely \emph{dynamic} ECG-shape features rather than absolute
+levels, since subject baselines have been removed.
 
 \section{Median-Baseline Comparison}
 The baseline predicts the training-target median for every validation example,
@@ -161,19 +166,21 @@ Median baseline & 0.992 & 1.013 \\
 \cmidrule(lr){2-3}\cmidrule(lr){4-5}
 Protocol & NMAE & NMSE & NMAE & NMSE \\
 \midrule
-d1 (random within-subj.)   & \textbf{0.918} & \textbf{0.896} & 0.971 & 1.062 \\
-d2 (temporal within-subj.) & \textbf{0.924} & \textbf{0.955} & 0.995 & 1.143 \\
-d3 (cross-subject)         & \textbf{1.065} & \textbf{1.276} & 1.096 & 1.366 \\
+d1 (random within-subj.)   & \textbf{0.920} & \textbf{0.896} & 0.971 & 1.062 \\
+d2 (temporal within-subj.) & \textbf{0.924} & \textbf{0.959} & 0.995 & 1.143 \\
+d3 (cross-subject)         & \textbf{1.003} & \textbf{1.122} & 1.096 & 1.366 \\
 \bottomrule
 \end{tabular}
 \end{minipage}
 \end{center}
 
 The HR model is far below the median baseline (NMAE $0.61$ vs.\ $0.99$). For glucose the
-model beats the baseline in every protocol, but the margin shrinks from the random split
-(d1) to the temporal split (d2) and nearly vanishes on unseen subjects (d3). This is the
-expected effect of non-independent splitting: participant-specific and temporally
-persistent structure inflates d1/d2 performance and does not transfer to new subjects,
-so the cross-subject model is heavily regularised toward the mean.
+model beats the median baseline in every protocol. On d3 it still sits near
+NMAE $=1$ (i.e.\ close to predicting the mean): with per-subject normalisation the
+absolute-level cues that help within a subject are removed, so across unseen subjects
+little signal remains and the model is regularised hard toward the mean
+($\alpha=10^{6}$, the top of the grid). This is the expected effect of non-independent
+splitting --- participant-specific and temporally persistent structure inflates d1/d2 and
+does not transfer to new subjects.
 
 \end{document}

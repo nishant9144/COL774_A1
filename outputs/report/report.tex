@@ -1,0 +1,186 @@
+\documentclass[10pt]{article}
+\usepackage[a4paper,margin=0.75in]{geometry}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{subcaption}
+\usepackage{caption}
+\usepackage[T1]{fontenc}
+\usepackage{siunitx}
+\setlength{\parskip}{2pt}
+\setlength{\parindent}{0pt}
+\captionsetup{font=small,labelfont=bf}
+
+\title{\vspace{-3.5em}COL~774 Assignment 1 --- Report\\ \large Linear Regression: Heart-Rate and CGM-Glucose Estimation}
+\author{%
+Nishant Kumar (Entry No.: 2023CS10522) \and Manvendra Rajpurohit (Entry No.: 2023CS10936)}
+\date{\vspace{-1em}}
+
+\begin{document}
+\maketitle
+\vspace{-2.2em}
+
+\section{Created Features and Final Models}
+
+\textbf{Part (c) --- Heart rate.} From each 10\,s example we rebuild the chronological
+signals from the block layout: BVP (\SI{64}{Hz}, 640 samples), the three accelerometer
+axes (\SI{32}{Hz}, 320 each) and their magnitude $\lVert a\rVert$, and EDA (\SI{4}{Hz},
+40 samples). The feature families are:
+\begin{itemize}\itemsep1pt
+  \item \emph{Whole-window statistics} (BVP, each acc axis, acc magnitude, EDA):
+  mean, std, min, max, quartiles, mean$|\cdot|$, MAD and RMS of successive differences,
+  and least-squares slope. Variability/derivative terms capture how much the signal
+  fluctuates rather than its absolute level.
+  \item \emph{BVP signal quality} on the band-passed pulse (moving-average band-pass):
+  autocorrelation peak and mean, autocorrelation evaluated at fixed rates
+  ($50/70/90/120/160$\,bpm), and amplitude-envelope statistics --- a clean periodic
+  pulse indicates rest and hence low HR.
+  \item \emph{Zero-crossing rates} of the band-passed BVP, band-passed acc magnitude,
+  and the BVP derivative (rest vs.\ motion cues), and inter-axis correlations
+  ($xy,xz,yz$).
+\end{itemize}
+Features are median-imputed and standardised on the training data, clipped, then
+given a per-feature polynomial expansion up to degree~3. The final model is
+\textbf{ridge regression} (closed form, intercept unregularised) with 5-fold CV
+selecting the regularisation $\lambda$ and the clip level by NMAE.
+
+\textbf{Part (d) --- CGM glucose.} Each 5-minute window exposes eight modalities.
+For \texttt{e4\_bvp}, \texttt{e4\_hr}, \texttt{e4\_eda}, \texttt{e4\_temp},
+\texttt{zephyr\_ecg} and \texttt{zephyr\_breathing} we compute a NaN-aware summary:
+mean, std, min, max, range, quartiles, IQR, energy, MAD, RMS of successive differences
+(RMSSD-like), lag-1 autocorrelation, zero-crossing rate, slope, and a first-fifth
+vs.\ last-fifth trend. For \texttt{e4\_acc} and \texttt{zephyr\_acc} we summarise the
+magnitude and add per-axis mean/std. All features are median-imputed, standardised and
+clipped on training data, then expanded per feature to degree $\in\{1,2\}$. The final
+predictor is \textbf{ridge regression}, linear in the final representation,
+$\hat y = w_0 + \mathbf{w}^{\top}\mathbf{z}$, with \emph{protocol-aware} validation:
+d1 uses shuffled 5-fold CV, d2 uses per-subject expanding-window temporal folds, and
+d3 uses \texttt{GroupKFold} on \texttt{subject\_id}. For d3 we additionally z-score every
+feature \emph{within each subject} (per-subject normalisation) before standardisation, to
+remove subject-specific baselines that do not transfer to unseen subjects. Throughout,
+\texttt{subject\_id} and \texttt{timestamp} are used only to build folds and to group the
+per-subject normalisation, never as features.
+
+\section{Normalized Squared Acceleration}
+For accelerometer samples $(a_x(t),a_y(t),a_z(t))$ the squared magnitude and its
+temporal-mean normalisation are
+\begin{equation}
+a_{sq}(t)=a_x(t)^2+a_y(t)^2+a_z(t)^2,\qquad
+\tilde a_{sq}(t)=\frac{a_{sq}(t)}{\tfrac{1}{T}\sum_{\tau=1}^{T}a_{sq}(\tau)} .
+\end{equation}
+This removes the static gravity/orientation baseline that differs between subjects, so
+$\tilde a_{sq}$ reflects only relative motion. Figure~\ref{fig:windows} shows a
+representative Part (a) window (BVP, $\tilde a_{sq}$, EDA, with HR target) and a
+representative Part (d) window (BVP, $\tilde a_{sq}$, EDA, ECG, HR, with glucose target).
+
+\begin{figure}[t]
+  \centering
+  \begin{subfigure}{0.49\textwidth}
+    \includegraphics[width=\linewidth]{figs/part_a_window.png}
+    \caption{Part (a) example, HR target $=75$\,bpm.}
+  \end{subfigure}\hfill
+  \begin{subfigure}{0.49\textwidth}
+    \includegraphics[width=\linewidth]{figs/part_d_window.png}
+    \caption{Part (d) example, glucose $=105$\,mg/dL.}
+  \end{subfigure}
+  \caption{Representative windows. Axes are labelled with physical units; the ECG panel
+  in (b) shows the first \SI{10}{s} of the \SI{300}{s} window for waveform visibility,
+  all other Part (d) panels span the full window.}
+  \label{fig:windows}
+\end{figure}
+
+\section{Top Five Features (by $|$standardized coefficient$|$)}
+Feature importance uses the absolute value of the regression coefficient after the
+final features are standardised, so magnitudes are directly comparable.
+
+\begin{center}
+\small
+\begin{minipage}{0.46\textwidth}
+\centering
+\captionof{table}{Part (c) --- heart rate.}
+\begin{tabular}{@{}llr@{}}
+\toprule
+Feature & Modality & $|\text{std.\ coef}|$ \\
+\midrule
+\texttt{bvp\_mad}$^2$   & BVP & 17.86 \\
+\texttt{bvp\_mad}       & BVP & 15.96 \\
+\texttt{accx\_mean}$^2$ & Acc $x$ & 15.26 \\
+\texttt{accx\_mean}     & Acc $x$ & 13.60 \\
+\texttt{accx\_mad}$^2$  & Acc $x$ & 13.57 \\
+\bottomrule
+\end{tabular}
+\end{minipage}\hfill
+\begin{minipage}{0.52\textwidth}
+\centering
+\captionof{table}{Part (d) --- glucose (per protocol).}
+\begin{tabular}{@{}lllr@{}}
+\toprule
+Proto & Feature & Modality & $|\text{std.\ coef}|$ \\
+\midrule
+d1 & \texttt{zephyr\_breathing\_max}    & Breath  & 17.75 \\
+d1 & \texttt{zephyr\_breathing\_mad}    & Breath  & 14.01 \\
+d2 & \texttt{zephyr\_acc\_ax1\_mean}$^2$& Z.\ Acc & 1.50 \\
+d2 & \texttt{zephyr\_ecg\_max}          & ECG     & 1.25 \\
+d3 & \texttt{zephyr\_ecg\_max}$^2$      & ECG     & 0.043 \\
+d3 & \texttt{zephyr\_ecg\_min}$^2$      & ECG     & 0.040 \\
+\bottomrule
+\end{tabular}
+\end{minipage}
+\end{center}
+
+\emph{Interpretation.} For HR, BVP \texttt{mad} (successive-difference variability)
+and acc-$x$ level/variability dominate: HR is largely an activity-driven quantity, so
+motion amplitude and pulse-shape variability are the strongest cues. For glucose, d1 is
+led by respiration level/variability (\texttt{zephyr\_breathing}); on d2 and especially
+d3 the standardised magnitudes collapse (d3 $\sim\!0.04$), reflecting the very heavy
+shrinkage ($\alpha=10^{6}$) needed to generalise. After per-subject normalisation the
+surviving d3 terms are purely \emph{dynamic} ECG-shape features rather than absolute
+levels, since subject baselines have been removed.
+
+\section{Median-Baseline Comparison}
+The baseline predicts the training-target median for every validation example,
+$\hat y^{(i)}_{\text{median}}=\operatorname{median}(y_{\text{train}})$, scored on the
+same local validation examples (Part (c): internal 5-fold split of \texttt{train.csv};
+Part (d): the protocol-specific local validation set).
+
+\begin{center}
+\small
+\begin{minipage}{0.40\textwidth}
+\centering
+\captionof{table}{Part (c) --- heart rate.}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+ & NMAE & NMSE \\
+\midrule
+Ridge model     & \textbf{0.613} & \textbf{0.460} \\
+Median baseline & 0.992 & 1.013 \\
+\bottomrule
+\end{tabular}
+\end{minipage}\hfill
+\begin{minipage}{0.58\textwidth}
+\centering
+\captionof{table}{Part (d) --- glucose, by split protocol.}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+ & \multicolumn{2}{c}{Ridge model} & \multicolumn{2}{c}{Median baseline} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Protocol & NMAE & NMSE & NMAE & NMSE \\
+\midrule
+d1 (random within-subj.)   & \textbf{0.920} & \textbf{0.896} & 0.971 & 1.062 \\
+d2 (temporal within-subj.) & \textbf{0.924} & \textbf{0.959} & 0.995 & 1.143 \\
+d3 (cross-subject)         & \textbf{1.003} & \textbf{1.122} & 1.096 & 1.366 \\
+\bottomrule
+\end{tabular}
+\end{minipage}
+\end{center}
+
+The HR model is far below the median baseline (NMAE $0.61$ vs.\ $0.99$). For glucose the
+model beats the median baseline in every protocol. On d3 it still sits near
+NMAE $=1$ (i.e.\ close to predicting the mean): with per-subject normalisation the
+absolute-level cues that help within a subject are removed, so across unseen subjects
+little signal remains and the model is regularised hard toward the mean
+($\alpha=10^{6}$, the top of the grid). This is the expected effect of non-independent
+splitting --- participant-specific and temporally persistent structure inflates d1/d2 and
+does not transfer to new subjects.
+
+\end{document}

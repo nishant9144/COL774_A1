@@ -1,0 +1,8 @@
+COL774 A1 Part (b) public evaluation
+Output format: PASS
+Candidate-lambda order: PASS
+bestlambda is a candidate: PASS
+bestlambda matches minimum reported CV error: PASS
+Predictions match submitted weights: PASS
+Public NMAE: 0.97904591
+Public NMSE: 0.98902116

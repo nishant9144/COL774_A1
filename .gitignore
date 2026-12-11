@@ -1,4 +1,14 @@
-outputs/
-partd/
-partabc/
-environment.yml
+# Datasets are large and are not redistributed here.
+partabc/*
+!partabc/*.txt
+partd/*
+!partd/Data_organization.md
+!partd/Split_description.png
+outputs/_eval/
+outputs/partd_prepared/
+outputs/part_d/*.npy
+
+.DS_Store
+.idea/
+__pycache__/
+*.pyc

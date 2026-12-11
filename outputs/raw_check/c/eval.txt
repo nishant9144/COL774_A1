@@ -1,0 +1,4 @@
+COL774 A1 Part (c) public evaluation
+Output format: PASS
+Public NMAE: 0.61250244
+Public NMSE: 0.48178401

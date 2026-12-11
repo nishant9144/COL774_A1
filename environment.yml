@@ -1,0 +1,27 @@
+# COL 774 - Assignment 1 : conda environment (local development)
+#
+#   conda env create -f environment.yml
+#   conda activate col774
+#   python check_env.py
+#
+# Names-only (no hard pins) so the conda-forge solver picks a mutually
+# compatible recent set. Reconcile with the COURSE-supplied requirements.txt
+# (the grader's Kaggle env) once it is available, so local behaviour matches.
+#
+# Reference versions that these scripts were tested against:
+#   python 3.11-3.12, numpy>=2.0, pandas>=2.2, scipy>=1.13,
+#   scikit-learn>=1.4, matplotlib>=3.8  (PyWavelets / NeuroKit2 for Part d extras)
+name: col774
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - numpy          # parts a-e
+  - pandas         # csv I/O
+  - scipy          # part d feature extraction (allowed)
+  - scikit-learn   # part c/d/e: scaling, CV, feature selection, linear models
+  - pywavelets     # part d wavelet features (allowed)
+  - matplotlib     # report.pdf plots only
+  - pip
+  - pip:
+      - neurokit2  # part d physiological features (allowed); pip is most reliable

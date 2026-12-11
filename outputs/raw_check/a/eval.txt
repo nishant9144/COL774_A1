@@ -1,0 +1,5 @@
+COL774 A1 Part (a) public evaluation
+Output format: PASS
+Predictions match submitted weights: PASS
+Public NMAE: 0.97907580
+Public NMSE: 0.98908187
